@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "extension",
-  "description": "Transformers.js | Sample browser extension",
+  "name": "AltGenerator",
+  "description": "AltGenerator - tool to generate and cache alt text for webpages",
   "version": "0.0.1",
   "permissions": [
     "activeTab",
@@ -9,6 +9,9 @@
     "contextMenus",
     "storage",
     "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "https://cdn.jsdelivr.net/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -31,7 +34,7 @@
       "24": "icons/icon.png",
       "32": "icons/icon.png"
     },
-    "default_title": "Transformers.js",
+    "default_title": "AltGenerator",
     "default_popup": "popup.html"
   },
   "content_security_policy": {

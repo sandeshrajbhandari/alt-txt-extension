@@ -2,7 +2,20 @@
 
 import { env, pipeline } from '@huggingface/transformers';
 
-const MODEL_ID = 'Xenova/distilbert-base-uncased-finetuned-sst-2-english';
+// Configure environment for MV3
+env.allowRemoteModels = true;
+env.useBrowserCache = true;
+// Hint ORT wasm asset paths and reduce threading to avoid unsupported features in some contexts
+env.backends = env.backends || {};
+env.backends.onnx = env.backends.onnx || {};
+env.backends.onnx.wasm = {
+	...(env.backends.onnx.wasm || {}),
+	wasmPaths: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.0/dist/',
+	proxy: true,
+	numThreads: 1,
+};
+
+const MODEL_ID = 'Xenova/vit-gpt2-image-captioning';
 
 const defaultModelStatus = () => ({
     status: 'not_loaded', // not_loaded | loading | ready | error
@@ -83,7 +96,7 @@ const refreshCachedState = async () => {
 };
 
 class PipelineSingleton {
-    static task = 'text-classification';
+    static task = 'image-to-text';
     static model = MODEL_ID;
     static instance = null;
     static loadingPromise = null;
@@ -164,33 +177,50 @@ class PipelineSingleton {
     }
 }
 
-// Create generic classify function, which will be reused for the different types of events.
-const classify = async (text) => {
-    // Get the pipeline instance. This will load and build the model when run for the first time.
-    let model = await PipelineSingleton.getInstance();
-    
-    // Actually run the model on the input text
+// Download an image URL as a Blob for robust cross-origin handling
+const downloadImageAsBlob = async (imageUrl) => {
+	try {
+		const response = await fetch(imageUrl, {
+			// Let the browser handle CORS; extensions can generally fetch cross-origin
+			method: 'GET',
+			cache: 'no-cache',
+			credentials: 'omit',
+		});
+		if (!response.ok) {
+			throw new Error(`HTTP ${response.status} while fetching image`);
+		}
+		const blob = await response.blob();
+		if (!blob || blob.size === 0) {
+			throw new Error('Downloaded image is empty');
+		}
+		return blob;
+	} catch (err) {
+		throw new Error(`Failed to download image: ${err.message || String(err)}`);
+	}
+};
+
+// Caption a single image URL (downloads the image and feeds it to the model)
+const captionImage = async (imageUrl) => {
+    const model = await PipelineSingleton.getInstance();
     const start = performance.now();
-    // Add artificial 2s delay before running inference
-    console.log('Running inference...');
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    console.log('Inference complete after 2 seconds');
     updateInferenceStatus({
         status: 'running',
-        message: 'Running inference...',
+        message: 'Generating captions...',
         progress: null,
         durationMs: null,
     });
-
     try {
-        let result = await model(text);
+		// Prefer passing a Blob to avoid CORS/taint issues that can arise with direct URL usage
+		const imageBlob = await downloadImageAsBlob(imageUrl);
+		const result = await model(imageBlob);
         updateInferenceStatus({
             status: 'idle',
-            message: 'Inference complete',
+            message: 'Captions ready',
             progress: null,
             durationMs: performance.now() - start,
         });
-        return result;
+        const text = Array.isArray(result) && result[0]?.generated_text ? result[0].generated_text : String(result);
+        return text;
     } catch (error) {
         updateInferenceStatus({
             status: 'error',
@@ -202,6 +232,99 @@ const classify = async (text) => {
     }
 };
 
+// Cache helpers
+const ALT_CACHE_PREFIX = 'altCache:';
+const getAltCacheKey = (pageUrl) => `${ALT_CACHE_PREFIX}${pageUrl}`;
+
+const getPageAltCache = (pageUrl) =>
+    new Promise((resolve) => {
+        chrome.storage.local.get(getAltCacheKey(pageUrl), (items) => {
+            resolve(items[getAltCacheKey(pageUrl)] ?? {});
+        });
+    });
+
+const setPageAltCache = (pageUrl, data) =>
+    new Promise((resolve) => {
+        chrome.storage.local.set({ [getAltCacheKey(pageUrl)]: data }, () => resolve());
+    });
+
+const captionImagesForPage = async (pageUrl, imageUrls = []) => {
+    const cache = await getPageAltCache(pageUrl);
+    const toProcess = [];
+    for (const url of imageUrls) {
+        if (!cache[url]) {
+            toProcess.push(url);
+        }
+    }
+    for (const url of toProcess) {
+        try {
+            const caption = await captionImage(url);
+            cache[url] = caption;
+            await setPageAltCache(pageUrl, cache);
+        } catch (e) {
+            // eslint-disable-next-line no-console
+            console.warn('[background] Failed to caption image', url, e);
+        }
+    }
+    return cache;
+};
+
+// Fallback: extract image URLs in page context without content.js
+const extractImageUrlsInTab = async (tabId, mode = 'no-alt') => {
+    return new Promise((resolve, reject) => {
+        chrome.scripting.executeScript({
+            target: { tabId },
+            func: (selectedMode) => {
+                const toAbsoluteUrl = (url) => {
+                    try { return new URL(url, window.location.href).toString(); } catch { return url; }
+                };
+                const imgs = Array.from(document.images || []);
+                const hasNoAlt = (img) => !img.hasAttribute('alt') || (img.getAttribute('alt') || '').trim() === '';
+                const hasSmallAlt = (img) => {
+                    const alt = (img.getAttribute('alt') || '').trim();
+                    if (!alt) return false;
+                    return alt.split(/\s+/).filter(Boolean).length <= 1;
+                };
+                let candidates = [];
+                switch (selectedMode) {
+                    case 'no-alt':
+                        candidates = imgs.filter(hasNoAlt);
+                        break;
+                    case 'small-alt':
+                        candidates = imgs.filter(hasSmallAlt);
+                        break;
+                    case 'test':
+                        candidates = imgs.slice(0, 4);
+                        break;
+                    default:
+                        candidates = imgs.filter(hasNoAlt);
+                }
+                const seen = new Set();
+                const urls = [];
+                for (const img of candidates) {
+                    const u = toAbsoluteUrl(img.src || '');
+                    if (!u || u.startsWith('data:')) continue;
+                    if (!seen.has(u)) { seen.add(u); urls.push(u); }
+                }
+                return urls;
+            },
+            args: [mode],
+        }, (results) => {
+            const err = chrome.runtime.lastError;
+            if (err) {
+                reject(new Error(err.message));
+                return;
+            }
+            try {
+                const urls = results && results[0] && Array.isArray(results[0].result) ? results[0].result : [];
+                resolve(urls);
+            } catch (e) {
+                reject(e);
+            }
+        });
+    });
+};
+
 ////////////////////// 1. Context Menus //////////////////////
 //
 // Add a listener to create the initial context menu items,
@@ -209,30 +332,16 @@ const classify = async (text) => {
 chrome.runtime.onInstalled.addListener(function () {
     // Register a context menu item that will only show up for selection text.
     chrome.contextMenus.create({
-        id: 'classify-selection',
-        title: 'Classify "%s"',
-        contexts: ['selection'],
+        id: 'altgenerator-run',
+        title: 'AltGenerator: generate alt text',
+        contexts: ['page'],
     });
 });
 
-// Perform inference when the user clicks a context menu
+// Perform when the user clicks a context menu
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-    // Ignore context menu clicks that are not for classifications (or when there is no input)
-    if (info.menuItemId !== 'classify-selection' || !info.selectionText) return;
-
-    // Perform classification on the selected text
-    let result = await classify(info.selectionText);
-
-    // Do something with the result
-    chrome.scripting.executeScript({
-        target: { tabId: tab.id },    // Run in the tab that the user clicked in
-        args: [result],               // The arguments to pass to the function
-        function: (result) => {       // The function to run
-            // NOTE: This function is run in the context of the web page, meaning that `document` is available.
-            console.log('result', result)
-            console.log('document', document)
-        },
-    });
+    if (info.menuItemId !== 'altgenerator-run') return;
+    chrome.tabs.sendMessage(tab.id, { action: 'runAltGenerator', mode: 'no-alt' });
 });
 //////////////////////////////////////////////////////////////
 
@@ -241,15 +350,27 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 // Listen for messages from the UI, process it, and send the result back.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.action) {
-        case 'classify': {
-            // Run model prediction asynchronously
+        case 'captionImages': {
             (async function () {
                 try {
-                    console.log('Classifying...');
-                    let result = await classify(message.text);
+                    const { pageUrl, images } = message;
+                    const result = await captionImagesForPage(pageUrl, images ?? []);
                     sendResponse({ success: true, data: result });
                 } catch (error) {
-                    sendResponse({ success: false, error: error.message ?? 'Failed to classify input' });
+                    sendResponse({ success: false, error: error.message ?? 'Failed to caption images' });
+                }
+            })();
+            return true;
+        }
+        case 'captionTabImages': {
+            (async function () {
+                try {
+                    const { tabId, pageUrl, mode } = message;
+                    const urls = await extractImageUrlsInTab(tabId, mode || 'no-alt');
+                    const result = await captionImagesForPage(pageUrl, urls);
+                    sendResponse({ success: true, data: result, urls });
+                } catch (error) {
+                    sendResponse({ success: false, error: error.message ?? 'Failed to caption tab images' });
                 }
             })();
             return true;
@@ -267,6 +388,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 try {
                     PipelineSingleton.reset();
                     await env.clearCache?.();
+                    // Clear alt caches too
+                    chrome.storage.local.get(null, (items) => {
+                        const keys = Object.keys(items).filter((k) => k.startsWith(ALT_CACHE_PREFIX));
+                        if (keys.length) {
+                            chrome.storage.local.remove(keys);
+                        }
+                    });
                     await refreshCachedState();
                     updateModelStatus({
                         status: 'not_loaded',

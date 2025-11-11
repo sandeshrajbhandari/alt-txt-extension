@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Transformers.js | Sample Browser Extension</title>
+    <title>AltGenerator</title>
 
     <!-- Load styles -->
     <link rel="stylesheet" href="popup.css" />
@@ -13,8 +13,8 @@
 
 <body>
     <div class="container">
-        <h1>Transformers.js</h1>
-        <h2>Run 🤗 Transformers in a Browser Extension!</h2>
+        <h1>AltGenerator</h1>
+        <h2>Tool to generate and cache alt text for webpages</h2>
         <section class="status-section">
             <div class="status-row">
                 <span class="status-label">Model status</span>
@@ -25,13 +25,20 @@
             </div>
             <button id="clear-cache" class="secondary-button" type="button">Clear model cache</button>
         </section>
-        <input id="text" placeholder="Enter text here">
-        <button id="run-inference" type="button">Run inference</button>
+        <section style="margin-top: 16px;">
+            <label for="mode" class="status-label">Mode</label>
+            <select id="mode" style="width: 100%; margin: 8px 0;">
+                <option value="no-alt">No alt</option>
+                <option value="small-alt">Small alt (one word)</option>
+                <option value="test">Test mode (first 4 images)</option>
+            </select>
+            <button id="generate-alt" type="button">Generate on this page</button>
+        </section>
         <div id="inference-status" class="inference-status" hidden>
             <span class="loader-spinner" aria-hidden="true"></span>
             <span id="inference-status-text">Preparing inference...</span>
         </div>
-        <pre id="output"></pre>
+        <pre id="output" style="max-height: 180px; overflow: auto;"></pre>
     </div>
 </body>
 
