@@ -168,9 +168,13 @@ class PipelineSingleton {
 const classify = async (text) => {
     // Get the pipeline instance. This will load and build the model when run for the first time.
     let model = await PipelineSingleton.getInstance();
-
+    
     // Actually run the model on the input text
     const start = performance.now();
+    // Add artificial 2s delay before running inference
+    console.log('Running inference...');
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    console.log('Inference complete after 2 seconds');
     updateInferenceStatus({
         status: 'running',
         message: 'Running inference...',
@@ -241,6 +245,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             // Run model prediction asynchronously
             (async function () {
                 try {
+                    console.log('Classifying...');
                     let result = await classify(message.text);
                     sendResponse({ success: true, data: result });
                 } catch (error) {

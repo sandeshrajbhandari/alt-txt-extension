@@ -13,7 +13,8 @@ const selectElements = () => ({
     modelProgress: document.getElementById('model-progress'),
     modelProgressBar: document.querySelector('#model-progress .progress-bar'),
     clearCacheButton: document.getElementById('clear-cache'),
-    inferenceSection: document.getElementById('inference-section'),
+    runButton: document.getElementById('run-inference'),
+    inferenceStatus: document.getElementById('inference-status'),
     inferenceStatusText: document.getElementById('inference-status-text'),
 });
 
@@ -61,30 +62,39 @@ const updateModelUI = (elements, modelStatus) => {
 const updateInferenceUI = (elements, inferenceStatus) => {
     state.inference = inferenceStatus;
 
-    if (!inferenceStatus || inferenceStatus.status === 'idle') {
-        elements.inferenceSection.hidden = true;
-        return;
+    const status = inferenceStatus?.status ?? 'idle';
+    const message = inferenceStatus?.message ?? '';
+    const isRunning = status === 'running';
+    const isError = status === 'error';
+    const shouldShow = isRunning || isError;
+
+    if (elements.inferenceStatus) {
+        elements.inferenceStatus.hidden = !shouldShow;
+        elements.inferenceStatus.classList.toggle('is-running', isRunning);
+        elements.inferenceStatus.classList.toggle('is-error', isError);
     }
 
-    elements.inferenceSection.hidden = false;
-
-    if (inferenceStatus.status === 'running') {
-        elements.inferenceStatusText.textContent = inferenceStatus.message ?? 'Running inference...';
-        return;
+    if (elements.inferenceStatusText) {
+        if (isRunning) {
+            elements.inferenceStatusText.textContent = message || 'Running inference...';
+        } else if (isError) {
+            elements.inferenceStatusText.textContent = message || 'Inference failed';
+        } else {
+            // Reset default helper text when idle/hidden so next run starts from a neutral state
+            elements.inferenceStatusText.textContent = 'Preparing inference...';
+        }
     }
 
-    if (inferenceStatus.status === 'error') {
-        elements.inferenceStatusText.textContent = `Error: ${inferenceStatus.message ?? 'Inference failed'}`;
-        setTimeout(() => {
-            elements.inferenceSection.hidden = true;
-        }, 2000);
-        return;
-    }
+    if (elements.runButton) {
+        if (!elements.runButton.dataset.defaultLabel) {
+            elements.runButton.dataset.defaultLabel = elements.runButton.textContent;
+        }
 
-    elements.inferenceStatusText.textContent = inferenceStatus.message ?? 'Inference complete';
-    setTimeout(() => {
-        elements.inferenceSection.hidden = true;
-    }, 1000);
+        elements.runButton.disabled = isRunning;
+        elements.runButton.textContent = isRunning
+            ? 'Running...'
+            : elements.runButton.dataset.defaultLabel;
+    }
 };
 
 const handleClassificationResponse = (elements, response) => {
@@ -125,21 +135,39 @@ const requestStatusSnapshots = (elements) => {
 };
 
 const attachEventListeners = (elements) => {
-    elements.input.addEventListener('input', (event) => {
-        const text = event.target.value;
-
+    elements.runButton.addEventListener('click', () => {
+        const text = elements.input.value;
         if (!text) {
             elements.output.textContent = '';
             return;
         }
 
+        updateInferenceUI(elements, {
+            status: 'running',
+            message: 'Running inference...',
+        });
+        
         chrome.runtime.sendMessage({ action: 'classify', text }, (response) => {
             if (chrome.runtime.lastError) {
                 elements.output.textContent = `Error: ${chrome.runtime.lastError.message}`;
+                updateInferenceUI(elements, {
+                    status: 'error',
+                    message: chrome.runtime.lastError.message,
+                });
                 return;
             }
-
             handleClassificationResponse(elements, response);
+            if (response?.success) {
+                updateInferenceUI(elements, {
+                    status: 'idle',
+                    message: '',
+                });
+            } else if (response) {
+                updateInferenceUI(elements, {
+                    status: 'error',
+                    message: response.error ?? 'Inference failed',
+                });
+            }
         });
     });
 
@@ -175,7 +203,6 @@ const attachEventListeners = (elements) => {
         if (message.action === 'model-status') {
             updateModelUI(elements, message.payload);
         }
-
         if (message.action === 'inference-status') {
             updateInferenceUI(elements, message.payload);
         }
